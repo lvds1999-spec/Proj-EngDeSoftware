@@ -157,3 +157,35 @@ def finalizar_partida(id_partida):
         mensagem="Rodada finalizada e resultado calculado com sucesso.",
         status_code=200
     )
+
+
+@poker_bp.route("/<int:id_partida>/cartas", methods=["GET"])
+def consultar_cartas(id_partida):
+    """
+    US16 - Visualizar as próprias cartas.
+    Devolve somente as cartas privadas do jogador informado em 'idJogador'.
+    """
+    id_jogador_param = request.args.get("idJogador")
+    if not id_jogador_param or not re.fullmatch(r"[0-9]+", id_jogador_param):
+        return error_response(
+            "O parâmetro de consulta 'idJogador' é obrigatório e deve ser um inteiro positivo.",
+            status_code=400
+        )
+
+    id_jogador = int(id_jogador_param)
+    if id_jogador <= 0:
+        return error_response(
+            "O parâmetro de consulta 'idJogador' deve ser um inteiro positivo.",
+            status_code=400
+        )
+
+    try:
+        dados = obter_fachada_poker().consultar_cartas(id_partida, id_jogador)
+    except PokerFacadeError as erro:
+        return error_response(erro.mensagem, status_code=erro.status_code)
+
+    return success_response(
+        dados=dados,
+        mensagem="Cartas do jogador recuperadas com sucesso.",
+        status_code=200
+    )

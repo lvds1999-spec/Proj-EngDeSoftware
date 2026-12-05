@@ -99,6 +99,18 @@ class PokerModel:
             (partida_id,)
         ).fetchall()
 
+    def listar_cartas_do_jogador(self, partida_id, jogador_id):
+        """Cartas privadas de um único jogador; nunca as de outro."""
+        return self.connection.execute(
+            """
+            SELECT valor, naipe
+            FROM cartas
+            WHERE partida_id = ? AND jogador_id = ?
+            ORDER BY posicao
+            """,
+            (partida_id, jogador_id)
+        ).fetchall()
+
     def salvar_resultados(self, partida_id, pontuacoes, vencedores):
         for jogador_id, pontos in pontuacoes.items():
             self.connection.execute(

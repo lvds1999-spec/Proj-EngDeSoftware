@@ -5,6 +5,7 @@ from werkzeug.security import generate_password_hash
 
 from app.database import get_db
 from app.models.poker_model import PokerModel
+from app.proxies.mao_jogador import AcessoNegadoError, MaoJogadorProxy
 from app.strategies.scoring import ESTRATEGIAS_PONTUACAO
 
 
@@ -12,6 +13,8 @@ MINIMO_JOGADORES = 2
 CARTAS_POR_JOGADOR = 2
 VALORES_CARTAS = ("2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A")
 NAIPES = ("copas", "ouros", "paus", "espadas")
+# A modalidade adotada tem uma única rodada por partida.
+RODADA_UNICA = 1
 
 
 class PokerFacadeError(Exception):
@@ -201,6 +204,39 @@ class PokerFacade:
         except PokerFacadeError:
             self.model.rollback()
             raise
+
+    def consultar_cartas(self, partida_id, jogador_id):
+        """US16: devolve somente as cartas privadas do próprio jogador."""
+        partida = self.model.buscar_partida(partida_id)
+        if partida is None:
+            raise PokerFacadeError("Partida não encontrada.", 404)
+        if not self.model.jogador_existe(jogador_id):
+            raise PokerFacadeError("Jogador não encontrado.", 404)
+
+        mao = MaoJogadorProxy(
+            self.model, partida_id, dono_id=jogador_id, solicitante_id=jogador_id
+        )
+        try:
+            cartas = mao.obter_cartas()
+        except AcessoNegadoError as erro:
+            raise PokerFacadeError(erro.mensagem, 403) from erro
+
+        if partida["status"] == "aberta":
+            raise PokerFacadeError(
+                "A partida ainda não foi iniciada; as cartas não foram distribuídas.",
+                409,
+            )
+        if not cartas:
+            raise PokerFacadeError(
+                "Não há cartas distribuídas para este jogador nesta rodada.", 409
+            )
+
+        return {
+            "idPartida": partida_id,
+            "idJogador": jogador_id,
+            "rodada": RODADA_UNICA,
+            "cartas": cartas,
+        }
 
 
 def obter_fachada_poker():

@@ -39,6 +39,7 @@ Projeto da disciplina de Engenharia de Software. Repositório:
 | US13 | Criação, embaralhamento e distribuição das cartas ao iniciar | (dentro de `iniciar`) | #13 a #15 |
 | Finalizar rodada | Pontuação das mãos e definição dos vencedores (padrão Strategy) | `POST /poker/{idPartida}/finalizar` | PR #23 |
 | Fachada | Acesso das rotas ao modelo por uma interface única (padrão Facade) | — | PR #23 |
+| US16 | Consulta das próprias cartas, protegida por um Proxy de proteção | `GET /poker/{idPartida}/cartas?idJogador={id}` | — |
 
 ## Tecnologias
 
@@ -64,12 +65,14 @@ Projeto da disciplina de Engenharia de Software. Repositório:
 │   ├── facades/poker_facade.py  # PokerFacade: casos de uso do jogo (padrão Facade)
 │   ├── models/poker_model.py    # PokerModel: consultas e gravações no banco
 │   ├── strategies/scoring.py    # Estratégias de pontuação (padrão Strategy)
+│   ├── proxies/mao_jogador.py   # Acesso às cartas privadas (padrão Proxy de proteção)
 │   └── utils/responses.py       # Formato padrão das respostas JSON
 └── tests/
     ├── conftest.py              # Aplicação e banco temporário para cada teste
     ├── test_poker.py            # Cadastro, partidas abertas, entrada e padronização
     ├── test_iniciar.py          # Início de partida e distribuição de cartas
     ├── test_finalizar.py        # Finalização da rodada e estratégias
+    ├── test_cartas.py           # US16: proxy, fachada, rota e privacidade das cartas
     └── test_fluxo_completo.py   # Fluxo de ponta a ponta
 ```
 
@@ -83,6 +86,8 @@ flowchart LR
     R -->|única dependência| F[PokerFacade]
     F --> M[PokerModel]
     F --> S[ScoringStrategy]
+    F --> P[MaoJogadorProxy]
+    P --> M
     M --> D[(SQLite)]
 ```
 
@@ -96,6 +101,8 @@ flowchart LR
   as consultas SQL.
 - **Estratégias** ([app/strategies/scoring.py](app/strategies/scoring.py)):
   calculam a pontuação e escolhem os vencedores.
+- **Proxies** ([app/proxies/mao_jogador.py](app/proxies/mao_jogador.py)):
+  controlam o acesso às cartas privadas de cada jogador.
 
 ## Como executar
 
@@ -169,6 +176,7 @@ Resumo:
 | `POST` | `/poker/{idPartida}/entrar?idJogador={id}` | US10 |
 | `POST` | `/poker/{idPartida}/iniciar?idJogador={id}` | US12 e US13 |
 | `POST` | `/poker/{idPartida}/finalizar?estrategia={nome}` | Finalizar rodada |
+| `GET` | `/poker/{idPartida}/cartas?idJogador={id}` | US16 |
 
 Erros gerais: rota inexistente retorna `404` e método não permitido retorna
 `405`, ambos no formato JSON acima.
@@ -375,6 +383,66 @@ Resposta `200 OK`:
 | Partida que não está em andamento | 409 | Somente partidas em andamento podem ser finalizadas. |
 | Algum participante sem exatamente 2 cartas | 409 | A rodada não possui duas cartas válidas por participante. |
 
+### US16 — `GET /poker/{idPartida}/cartas?idJogador={id}`
+
+> Como jogador, gostaria de visualizar minhas cartas para tomar decisões
+> durante a partida.
+
+Devolve as cartas privadas do jogador que faz a consulta. `idPartida` vem no
+caminho e `idJogador` na query string, como na US10 e na US12.
+
+```bash
+curl "http://localhost:5000/poker/1/cartas?idJogador=7"
+```
+
+Resposta `200 OK`:
+
+```json
+{
+  "sucesso": true,
+  "mensagem": "Cartas do jogador recuperadas com sucesso.",
+  "dados": {
+    "idPartida": 1,
+    "idJogador": 7,
+    "rodada": 1,
+    "cartas": [
+      { "valor": "A", "naipe": "espadas" },
+      { "valor": "10", "naipe": "copas" }
+    ]
+  }
+}
+```
+
+| Campo | Significado |
+| --- | --- |
+| `cartas` | Somente as cartas do próprio jogador, na ordem em que foram distribuídas. Valor e naipe usam o mesmo formato gravado pela US13. |
+| `rodada` | Sempre `1`, porque a modalidade tem uma única rodada por partida |
+
+A resposta não tem `cartasComunitarias` porque a modalidade não usa cartas
+comunitárias. As cartas do baralho que não foram distribuídas não são gravadas
+na US13, então não podem ser expostas.
+
+As verificações são feitas nesta ordem:
+
+| Situação | HTTP | Mensagem |
+| --- | --- | --- |
+| `idJogador` ausente, não numérico ou zero | 400 | O parâmetro de consulta 'idJogador' é obrigatório e deve ser um inteiro positivo. |
+| Partida inexistente | 404 | Partida não encontrada. |
+| Jogador inexistente | 404 | Jogador não encontrado. |
+| Jogador não participa da partida | 403 | Jogador não participa desta partida. |
+| Partida ainda não iniciada (`aberta`) | 409 | A partida ainda não foi iniciada; as cartas não foram distribuídas. |
+| Partida em andamento sem cartas para o jogador | 409 | Não há cartas distribuídas para este jogador nesta rodada. |
+
+Outras regras:
+
+- A participação é verificada antes do estado da partida, como na US12. Quem
+  está fora da mesa recebe `403` mesmo que a partida não tenha começado.
+- Depois da finalização, o jogador ainda pode consultar as próprias cartas
+  para conferir o resultado. A finalização já divulga os pontos de todos.
+- O jogo não tem desistência (*fold*), então não existe esse caso.
+- Não há autenticação, como nos outros endpoints: o solicitante é identificado
+  pelo `idJogador`. O Proxy garante que esse jogador só recebe a própria mão.
+
 ## Padrões de projeto
 
 ### Facade — acesso das rotas ao modelo
@@ -384,8 +452,8 @@ Resposta `200 OK`:
 **Como funciona:**
 
 - `PokerFacade` oferece um método por caso de uso: `cadastrar_jogador`,
-  `listar_partidas_abertas`, `entrar_partida`, `iniciar_partida` e
-  `finalizar_partida`.
+  `listar_partidas_abertas`, `entrar_partida`, `iniciar_partida`,
+  `finalizar_partida` e `consultar_cartas`.
 - Cada método coordena o `PokerModel`, as estratégias, o hash de senha e as
   transações (`BEGIN IMMEDIATE` / `commit` / `rollback`).
 - Quando uma regra é violada, a fachada lança `PokerFacadeError(mensagem,
@@ -415,6 +483,41 @@ rotas.
 para trocar a regra sem mudar a rota nem o fluxo de finalização, e testar cada
 regra isoladamente. Uma nova regra exige só uma subclasse e uma entrada no
 registro `ESTRATEGIAS_PONTUACAO`.
+
+### Proxy de proteção — acesso às cartas privadas (US16)
+
+**Onde:** [app/proxies/mao_jogador.py](app/proxies/mao_jogador.py)
+
+**Participantes do padrão:**
+
+| Papel | Classe |
+| --- | --- |
+| Interface (sujeito) | `MaoJogador` (ABC): `partida_id`, `dono_id` e o método abstrato `obter_cartas()` |
+| Objeto real | `MaoJogadorReal`: lê do banco somente as cartas do dono, com `PokerModel.listar_cartas_do_jogador(partida_id, jogador_id)`, e devolve apenas `valor` e `naipe` |
+| Proxy | `MaoJogadorProxy`: recebe o `solicitante_id`. Só cria e consulta o objeto real se o solicitante for o dono da mão **e** participar da partida. Caso contrário, lança `AcessoNegadoError` |
+| Cliente | `PokerFacade.consultar_cartas`, que acessa a mão só pelo proxy e converte `AcessoNegadoError` em `PokerFacadeError` com status `403` |
+
+Fluxo: rota → `PokerFacade.consultar_cartas` → `MaoJogadorProxy.obter_cartas()`
+→ verificação de acesso → `MaoJogadorReal.obter_cartas()` → `PokerModel`.
+
+**Por que:** as cartas de cada jogador são a única informação secreta do
+jogo, então a regra "só o dono, participando da partida, vê a mão" precisa
+valer em qualquer leitura da mão, não apenas numa rota. O Proxy de proteção
+põe essa regra num único objeto com a mesma interface da mão real. A fachada
+pede as cartas sem saber como o acesso é decidido, e o objeto real nem é criado
+quando o acesso é negado. Os testes confirmam que, nesse caso, o banco não é
+consultado. A segurança também está na camada mais baixa: a consulta do
+modelo filtra por `partida_id` **e** `jogador_id`, então não existe caminho
+que leia a mão de outro jogador.
+
+A alternativa descartada foi colocar `if`s de autorização direto na fachada ou
+na rota. Funcionaria para um endpoint, mas misturaria a orquestração do caso
+de uso com o controle de acesso. Também espalharia a regra por cada nova
+leitura de cartas, como uma futura revelação no *showdown*, e seria fácil
+esquecê-la. Também foi considerado o Decorator, mas a intenção aqui é
+restringir o acesso a um objeto, não acrescentar comportamento a ele. Com o
+Proxy, a regra fica isolada e é testada sem banco (com um modelo falso). Uma
+mudança na política de acesso só altera o proxy.
 
 ## Banco de dados
 
@@ -454,7 +557,7 @@ python -m pip install -r requirements.txt
 python -m pytest -q
 ```
 
-Resultado atual: **53 testes, todos aprovados.** Cada teste usa uma aplicação
+Resultado atual: **82 testes, todos aprovados.** Cada teste usa uma aplicação
 nova com banco SQLite temporário ([tests/conftest.py](tests/conftest.py)).
 
 | Arquivo | O que cobre |
@@ -462,6 +565,7 @@ nova com banco SQLite temporário ([tests/conftest.py](tests/conftest.py)).
 | [tests/test_poker.py](tests/test_poker.py) | US01 (sucesso, hash da senha, corpo inválido, campos obrigatórios, e-mail inválido, senha curta, e-mail duplicado); US09 (lista vazia, listagem, filtro de mesas cheias e fechadas, carga idempotente dos exemplos); US10 (vínculo e contador, entrada duplicada, `idJogador` inválido, partida inexistente, mesa lotada ou fechada); migração de `responsavel_id`; padronização das respostas (`/poker/status`, 404, 405) |
 | [tests/test_iniciar.py](tests/test_iniciar.py) | US12 e US13: duas cartas por jogador sem repetição e sem exposição na resposta; partida inexistente (404); jogador inexistente (404); solicitante não responsável (403); menos de 2 participantes (409); partida já iniciada (409) |
 | [tests/test_finalizar.py](tests/test_finalizar.py) | Finalização com cada estratégia e gravação dos resultados; empate com vários vencedores; estratégia inválida (400); rodada sem duas cartas por jogador (409); teste unitário das classes `MaiorSomaStrategy` e `MenorSomaStrategy` |
+| [tests/test_cartas.py](tests/test_cartas.py) | US16: Proxy (libera ao dono; bloqueia outro jogador, jogador fora da partida e participante de outra partida, sem consultar o banco); consulta do modelo filtrada pelo dono; Fachada (cartas corretas, consulta após a finalização, 404 de partida e de jogador, 403, 409 de partida não iniciada e de rodada sem cartas); rota com a Fachada mockada (200 com o JSON esperado, cada erro, `idJogador` inválido, 405); privacidade com 3 jogadores e integração com a distribuição da US13 |
 | [tests/test_fluxo_completo.py](tests/test_fluxo_completo.py) | Ponta a ponta: cadastro de 3 jogadores, consulta de mesas, entrada dos 3 com conferência do contador, início pelo responsável, verificação das cartas gravadas, saída da mesa da lista de abertas e finalização |
 
 Para rodar só o teste de ponta a ponta:
@@ -480,7 +584,7 @@ python -m coverage run --branch --source=app -m pytest -q
 python -m coverage report -m
 ```
 
-Medição de 05/12/2026: **95%** no total. Por módulo: fachada 94%, estratégias
+Medição de 05/12/2026, antes da US16: **95%** no total. Por módulo: fachada 94%, estratégias
 95%, modelo 100% e rotas 98%.
 
 ## Organização do trabalho
@@ -497,14 +601,23 @@ O desenvolvimento foi dividido em issues e integrado por pull requests:
 | 2. Entrada em partidas | #6 a #10 (PRs #16 a #20) | Tabelas e relacionamentos, partidas de exemplo, US10, validações, contagem e testes |
 | 3. Início e distribuição | #11 a #15 e #21 (PR #22) | US12, baralho, embaralhamento, distribuição sem repetição (US13) e testes |
 | 4. Padrões de projeto | PR #23 | Fachada, Strategy, finalização da rodada, testes de início, de finalização e de ponta a ponta |
+| 5. Consulta das cartas | — | US16 com Proxy de proteção e testes |
 
 Contribuições de cada membro (registradas no Git ou informadas pela equipe):
 
 | Membro (GitHub) | Contribuição |
 | --- | --- |
-| lvds1999-spec | Estrutura inicial, US01, US09 e US10 (issues #1 a #10), tabelas e partidas de exemplo, README, testes de início de partida e de ponta a ponta |
+| lvds1999-spec (Lucas Vinícius) | Estrutura inicial, US01, US09 e US10 (issues #1 a #10), tabelas e partidas de exemplo, README, testes de início de partida e de ponta a ponta; US16 (consulta das próprias cartas) com o padrão Proxy de proteção e seus testes |
 | ravigalindo (Ravi Ferreira Galindo) | US12 e US13 (issue #21, PR #22); Fachada, Strategy, modelo e finalização da rodada com testes (PR #23) |
 | FellypeMeneses | Apoio e supervisão de parte do desenvolvimento, sem commits em seu nome; revisão e merge do PR #22 |
+
+Histórias com padrão de projeto e o membro responsável:
+
+| Membro | História | Padrão de projeto |
+| --- | --- | --- |
+| ravigalindo (Ravi Ferreira Galindo) | Acesso das rotas ao modelo (todas as histórias) | Facade |
+| ravigalindo (Ravi Ferreira Galindo) | Finalizar rodada | Strategy |
+| lvds1999-spec (Lucas Vinícius) | US16 — Visualizar as próprias cartas | Proxy de proteção |
 
 ## Limitações conhecidas
 
@@ -520,7 +633,6 @@ Contribuições de cada membro (registradas no Git ou informadas pela equipe):
 - **Testes:** o embaralhamento usa `SystemRandom` criado dentro da fachada e não
   pode ser substituído nos testes. Por isso, não há teste com resultado de
   distribuição fixo.
-- **Cartas:** nenhum endpoint permite ao jogador consultar as próprias cartas.
 - **Autenticação:** não há. O solicitante é identificado apenas pelo
   `idJogador` informado.
 
