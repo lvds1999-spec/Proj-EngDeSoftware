@@ -40,6 +40,16 @@ CREATE TABLE IF NOT EXISTS cartas (
     FOREIGN KEY (partida_id, jogador_id)
         REFERENCES participantes (partida_id, jogador_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS resultados (
+    partida_id INTEGER NOT NULL,
+    jogador_id INTEGER NOT NULL,
+    pontos INTEGER NOT NULL,
+    vencedor INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (partida_id, jogador_id),
+    FOREIGN KEY (partida_id, jogador_id)
+        REFERENCES participantes (partida_id, jogador_id) ON DELETE CASCADE
+);
 """
 
 SAMPLE_MATCHES = (
