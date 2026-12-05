@@ -6,13 +6,14 @@ from werkzeug.security import generate_password_hash
 from app.database import get_db
 from app.models.poker_model import PokerModel
 from app.proxies.mao_jogador import AcessoNegadoError, MaoJogadorProxy
-from app.strategies.scoring import ESTRATEGIAS_PONTUACAO
+from app.strategies.apuracao import criar_apuracao_padrao
+from app.strategies.mao import NAIPES, VALORES_CARTAS, Carta
 
 
 MINIMO_JOGADORES = 2
 CARTAS_POR_JOGADOR = 2
-VALORES_CARTAS = ("2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A")
-NAIPES = ("copas", "ouros", "paus", "espadas")
+# Nome da regra de apuração aceita em ``?estrategia=`` (avaliação de pôquer).
+APURACAO_POKER = "poker"
 # A modalidade adotada tem uma única rodada por partida.
 RODADA_UNICA = 1
 
@@ -29,8 +30,9 @@ class PokerFacadeError(Exception):
 class PokerFacade:
     """Ponto único de acesso das rotas ao modelo do pôquer."""
 
-    def __init__(self, model=None):
+    def __init__(self, model=None, apuracao=None):
         self.model = model or PokerModel(get_db())
+        self.apuracao = apuracao or criar_apuracao_padrao()
 
     def cadastrar_jogador(self, nome, email, senha):
         if self.model.buscar_jogador_por_email(email):
@@ -131,9 +133,8 @@ class PokerFacade:
             self.model.rollback()
             raise
 
-    def finalizar_partida(self, partida_id, nome_estrategia="maior_soma"):
-        estrategia_tipo = ESTRATEGIAS_PONTUACAO.get(nome_estrategia)
-        if estrategia_tipo is None:
+    def finalizar_partida(self, partida_id, nome_estrategia=None):
+        if nome_estrategia not in (None, APURACAO_POKER):
             raise PokerFacadeError("Estratégia de pontuação inválida.", 400)
 
         self.model.connection.execute("BEGIN IMMEDIATE")
@@ -149,11 +150,16 @@ class PokerFacade:
             registros = self.model.listar_cartas_da_partida(partida_id)
             cartas_por_jogador = {}
             nomes = {}
-            for registro in registros:
-                cartas_por_jogador.setdefault(registro["jogador_id"], []).append(
-                    registro["valor"]
-                )
-                nomes[registro["jogador_id"]] = registro["nome"]
+            try:
+                for registro in registros:
+                    cartas_por_jogador.setdefault(registro["jogador_id"], []).append(
+                        Carta(registro["valor"], registro["naipe"])
+                    )
+                    nomes[registro["jogador_id"]] = registro["nome"]
+            except ValueError as erro:
+                raise PokerFacadeError(
+                    "A rodada contém uma carta inválida.", 409
+                ) from erro
 
             participantes = self.model.listar_participantes(partida_id)
             ids_participantes = {item["jogador_id"] for item in participantes}
@@ -169,37 +175,34 @@ class PokerFacade:
                     "A rodada não possui duas cartas válidas por participante.", 409
                 )
 
-            estrategia = estrategia_tipo()
-            try:
-                pontuacoes = estrategia.calcular_pontuacoes(cartas_por_jogador)
-            except KeyError as erro:
-                raise PokerFacadeError(
-                    "A rodada contém um valor de carta inválido.", 409
-                ) from erro
-            vencedores = estrategia.selecionar_vencedores(pontuacoes)
-            self.model.salvar_resultados(partida_id, pontuacoes, vencedores)
+            apuracao = self.apuracao.apurar(cartas_por_jogador)
+            # "pontos" passa a ser a força da combinação (1 = carta alta ... 10 = royal flush).
+            pontuacoes = {
+                jogador_id: mao.categoria.forca
+                for jogador_id, mao in apuracao.maos.items()
+            }
+            self.model.salvar_resultados(
+                partida_id, pontuacoes, set(apuracao.vencedores)
+            )
             self.model.commit()
 
+            jogadores = {
+                jogador_id: {
+                    "idJogador": jogador_id,
+                    "nome": nomes[jogador_id],
+                    "pontos": mao.categoria.forca,
+                    "combinacao": mao.categoria.nome_exibicao,
+                    "cartas": [carta.como_dict() for carta in mao.cartas],
+                    "desempate": list(mao.desempate),
+                }
+                for jogador_id, mao in apuracao.maos.items()
+            }
             return {
                 "idPartida": partida_id,
                 "status": "finalizada",
-                "estrategia": estrategia.nome,
-                "pontuacoes": [
-                    {
-                        "idJogador": jogador_id,
-                        "nome": nomes[jogador_id],
-                        "pontos": pontos,
-                    }
-                    for jogador_id, pontos in sorted(pontuacoes.items())
-                ],
-                "vencedores": [
-                    {
-                        "idJogador": jogador_id,
-                        "nome": nomes[jogador_id],
-                        "pontos": pontuacoes[jogador_id],
-                    }
-                    for jogador_id in sorted(vencedores)
-                ],
+                "estrategia": APURACAO_POKER,
+                "pontuacoes": [jogadores[jogador_id] for jogador_id in sorted(jogadores)],
+                "vencedores": [jogadores[jogador_id] for jogador_id in apuracao.vencedores],
             }
         except PokerFacadeError:
             self.model.rollback()

@@ -88,6 +88,7 @@ def test_fluxo_completo_de_partida(client, app):
     assert finalizacao.status_code == 200
     resultado = finalizacao.get_json()["dados"]
     assert resultado["status"] == "finalizada"
-    assert resultado["estrategia"] == "maior_soma"
+    assert resultado["estrategia"] == "poker"
+    assert all(item["combinacao"] in ("Par", "Carta alta") for item in resultado["pontuacoes"])
     assert len(resultado["pontuacoes"]) == len(jogadores)
     assert resultado["vencedores"]

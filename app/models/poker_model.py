@@ -90,7 +90,7 @@ class PokerModel:
     def listar_cartas_da_partida(self, partida_id):
         return self.connection.execute(
             """
-            SELECT cartas.jogador_id, cartas.valor, jogadores.nome
+            SELECT cartas.jogador_id, cartas.valor, cartas.naipe, jogadores.nome
             FROM cartas
             JOIN jogadores ON jogadores.id = cartas.jogador_id
             WHERE cartas.partida_id = ?

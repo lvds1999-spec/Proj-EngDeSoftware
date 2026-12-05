@@ -1,1 +1,1 @@
-"""Estratégias de pontuação das rodadas."""
+"""Estratégias de avaliação das mãos do pôquer (padrão Strategy)."""
