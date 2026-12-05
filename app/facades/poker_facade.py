@@ -1,0 +1,210 @@
+from secrets import SystemRandom
+
+from flask import g
+from werkzeug.security import generate_password_hash
+
+from app.database import get_db
+from app.models.poker_model import PokerModel
+from app.strategies.scoring import ESTRATEGIAS_PONTUACAO
+
+
+MINIMO_JOGADORES = 2
+CARTAS_POR_JOGADOR = 2
+VALORES_CARTAS = ("2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A")
+NAIPES = ("copas", "ouros", "paus", "espadas")
+
+
+class PokerFacadeError(Exception):
+    """Erro de regra de negócio com código HTTP associado."""
+
+    def __init__(self, mensagem, status_code):
+        super().__init__(mensagem)
+        self.mensagem = mensagem
+        self.status_code = status_code
+
+
+class PokerFacade:
+    """Ponto único de acesso das rotas ao modelo do pôquer."""
+
+    def __init__(self, model=None):
+        self.model = model or PokerModel(get_db())
+
+    def cadastrar_jogador(self, nome, email, senha):
+        if self.model.buscar_jogador_por_email(email):
+            raise PokerFacadeError("E-mail já cadastrado.", 409)
+        senha_hash = generate_password_hash(senha)
+        return self.model.criar_jogador(nome, email, senha_hash)
+
+    def listar_partidas_abertas(self):
+        return [
+            {
+                "id": linha["id"],
+                "nome": linha["nome"],
+                "participantes": linha["participantes"],
+                "capacidade": linha["capacidade"],
+            }
+            for linha in self.model.listar_partidas_abertas()
+        ]
+
+    def entrar_partida(self, partida_id, jogador_id):
+        self.model.connection.execute("BEGIN IMMEDIATE")
+        try:
+            partida = self.model.buscar_partida(partida_id)
+            if partida is None:
+                raise PokerFacadeError("Partida não encontrada.", 404)
+            if not self.model.jogador_existe(jogador_id):
+                raise PokerFacadeError("Jogador não encontrado.", 404)
+            if self.model.jogador_participa(partida_id, jogador_id):
+                raise PokerFacadeError("Jogador já participa desta partida.", 409)
+            if partida["status"] != "aberta":
+                raise PokerFacadeError(
+                    "Não é possível entrar em uma partida que não está aberta.", 409
+                )
+            if partida["participantes"] >= partida["capacidade"]:
+                raise PokerFacadeError("A partida está lotada.", 409)
+
+            self.model.adicionar_participante(partida_id, jogador_id)
+            self.model.commit()
+            return {
+                "idPartida": partida_id,
+                "idJogador": jogador_id,
+                "participantes": partida["participantes"] + 1,
+            }
+        except PokerFacadeError:
+            self.model.rollback()
+            raise
+
+    def iniciar_partida(self, partida_id, jogador_id):
+        self.model.connection.execute("BEGIN IMMEDIATE")
+        try:
+            partida = self.model.buscar_partida(partida_id)
+            if partida is None:
+                raise PokerFacadeError("Partida não encontrada.", 404)
+            if not self.model.jogador_existe(jogador_id):
+                raise PokerFacadeError("Jogador não encontrado.", 404)
+            if partida["responsavel_id"] is None:
+                raise PokerFacadeError(
+                    "A partida ainda não possui um responsável.", 409
+                )
+            if partida["responsavel_id"] != jogador_id:
+                raise PokerFacadeError(
+                    "Somente o responsável pela partida pode iniciá-la.", 403
+                )
+            if partida["status"] != "aberta":
+                raise PokerFacadeError(
+                    "Não é possível iniciar uma partida que não está aberta.", 409
+                )
+
+            jogadores = self.model.listar_participantes(partida_id)
+            if len(jogadores) < MINIMO_JOGADORES:
+                raise PokerFacadeError(
+                    f"A partida precisa de pelo menos {MINIMO_JOGADORES} "
+                    "jogadores para iniciar.",
+                    409,
+                )
+
+            baralho = [
+                (valor, naipe)
+                for naipe in NAIPES
+                for valor in VALORES_CARTAS
+            ]
+            SystemRandom().shuffle(baralho)
+            for jogador in jogadores:
+                for posicao in range(1, CARTAS_POR_JOGADOR + 1):
+                    valor, naipe = baralho.pop()
+                    self.model.salvar_carta(
+                        partida_id, jogador["jogador_id"], valor, naipe, posicao
+                    )
+
+            self.model.iniciar_partida(partida_id, len(jogadores))
+            self.model.commit()
+            return {
+                "idPartida": partida_id,
+                "status": "em_andamento",
+                "participantes": len(jogadores),
+                "cartasPorJogador": CARTAS_POR_JOGADOR,
+            }
+        except PokerFacadeError:
+            self.model.rollback()
+            raise
+
+    def finalizar_partida(self, partida_id, nome_estrategia="maior_soma"):
+        estrategia_tipo = ESTRATEGIAS_PONTUACAO.get(nome_estrategia)
+        if estrategia_tipo is None:
+            raise PokerFacadeError("Estratégia de pontuação inválida.", 400)
+
+        self.model.connection.execute("BEGIN IMMEDIATE")
+        try:
+            partida = self.model.buscar_partida(partida_id)
+            if partida is None:
+                raise PokerFacadeError("Partida não encontrada.", 404)
+            if partida["status"] != "em_andamento":
+                raise PokerFacadeError(
+                    "Somente partidas em andamento podem ser finalizadas.", 409
+                )
+
+            registros = self.model.listar_cartas_da_partida(partida_id)
+            cartas_por_jogador = {}
+            nomes = {}
+            for registro in registros:
+                cartas_por_jogador.setdefault(registro["jogador_id"], []).append(
+                    registro["valor"]
+                )
+                nomes[registro["jogador_id"]] = registro["nome"]
+
+            participantes = self.model.listar_participantes(partida_id)
+            ids_participantes = {item["jogador_id"] for item in participantes}
+            if (
+                len(ids_participantes) < MINIMO_JOGADORES
+                or set(cartas_por_jogador) != ids_participantes
+                or any(
+                    len(cartas_por_jogador[jogador_id]) != CARTAS_POR_JOGADOR
+                    for jogador_id in ids_participantes
+                )
+            ):
+                raise PokerFacadeError(
+                    "A rodada não possui duas cartas válidas por participante.", 409
+                )
+
+            estrategia = estrategia_tipo()
+            try:
+                pontuacoes = estrategia.calcular_pontuacoes(cartas_por_jogador)
+            except KeyError as erro:
+                raise PokerFacadeError(
+                    "A rodada contém um valor de carta inválido.", 409
+                ) from erro
+            vencedores = estrategia.selecionar_vencedores(pontuacoes)
+            self.model.salvar_resultados(partida_id, pontuacoes, vencedores)
+            self.model.commit()
+
+            return {
+                "idPartida": partida_id,
+                "status": "finalizada",
+                "estrategia": estrategia.nome,
+                "pontuacoes": [
+                    {
+                        "idJogador": jogador_id,
+                        "nome": nomes[jogador_id],
+                        "pontos": pontos,
+                    }
+                    for jogador_id, pontos in sorted(pontuacoes.items())
+                ],
+                "vencedores": [
+                    {
+                        "idJogador": jogador_id,
+                        "nome": nomes[jogador_id],
+                        "pontos": pontuacoes[jogador_id],
+                    }
+                    for jogador_id in sorted(vencedores)
+                ],
+            }
+        except PokerFacadeError:
+            self.model.rollback()
+            raise
+
+
+def obter_fachada_poker():
+    """Reutiliza a Fachada durante a requisição atual."""
+    if "poker_facade" not in g:
+        g.poker_facade = PokerFacade()
+    return g.poker_facade

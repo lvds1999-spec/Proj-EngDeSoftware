@@ -83,3 +83,11 @@ def test_fluxo_completo_de_partida(client, app):
         partida_aberta["id"] != mesa["id"]
         for partida_aberta in partidas_apos_inicio.get_json()["dados"]
     )
+
+    finalizacao = client.post(f"/poker/{mesa['id']}/finalizar")
+    assert finalizacao.status_code == 200
+    resultado = finalizacao.get_json()["dados"]
+    assert resultado["status"] == "finalizada"
+    assert resultado["estrategia"] == "maior_soma"
+    assert len(resultado["pontuacoes"]) == len(jogadores)
+    assert resultado["vencedores"]

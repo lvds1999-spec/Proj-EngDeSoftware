@@ -52,8 +52,12 @@ partidas de exemplo automaticamente.
   participantes na mesma transação.
 - Início de partida pelo primeiro jogador que entrou na mesa, com mínimo de dois
   participantes e distribuição persistida de duas cartas privadas por jogador.
-- Criação automática das tabelas SQLite de jogadores, partidas, participantes e
-  cartas.
+- Finalização de rodada com soma dos valores das cartas, registro dos pontos e
+  identificação de um ou mais vencedores.
+- Acesso das rotas ao modelo por uma Fachada, que coordena as operações de jogo.
+- Estratégias intercambiáveis de maior ou menor soma para definir vencedores.
+- Criação automática das tabelas SQLite de jogadores, partidas, participantes,
+  cartas e resultados.
 - Carga idempotente de partidas de exemplo em desenvolvimento.
 - Testes automatizados com pytest.
 
@@ -62,7 +66,10 @@ partidas de exemplo automaticamente.
 A aplicação implementa partidas de pôquer. Ao iniciar uma partida, usa um
 baralho padrão de 52 cartas (13 valores e quatro naipes), embaralhado, e
 distribui duas cartas privadas para cada participante. Uma mesma carta não pode
-ser distribuída mais de uma vez na partida.
+ser distribuída mais de uma vez na partida. Na finalização, as cartas valem de
+2 a 10 pelo valor numérico; J vale 11, Q vale 12, K vale 13 e A vale 14. A
+estratégia padrão vence pela maior soma; também é possível selecionar a menor
+soma. Empates registram todos os jogadores empatados como vencedores.
 
 ## Endpoints
 
@@ -80,6 +87,7 @@ Endpoints disponíveis:
 | `GET` | `/poker/partidasAbertas` | Lista partidas abertas que ainda têm vagas. |
 | `POST` | `/poker/{idPartida}/entrar?idJogador={idJogador}` | Adiciona um jogador à partida. |
 | `POST` | `/poker/{idPartida}/iniciar?idJogador={idJogador}` | Inicia a partida e distribui as cartas. |
+| `POST` | `/poker/{idPartida}/finalizar?estrategia={estrategia}` | Calcula os pontos e finaliza a rodada. |
 
 ### `GET /`
 
@@ -175,6 +183,33 @@ ou jogadores inválidos retornam `404`; um solicitante que não seja responsáve
 retorna `403`; mesa sem responsável, com poucos participantes ou já iniciada
 retorna `409`.
 
+### `POST /poker/{idPartida}/finalizar?estrategia={estrategia}`
+
+Calcula os pontos das duas cartas privadas de cada participante, persiste os
+resultados e altera o estado da partida para `finalizada`. Exemplo:
+
+```text
+POST /poker/1/finalizar?estrategia=maior_soma
+```
+
+`estrategia` é opcional e assume `maior_soma`; os valores aceitos são
+`maior_soma` e `menor_soma`. A resposta inclui a pontuação de cada participante
+e a lista de vencedores (incluindo todos os empatados). Estratégia inválida
+retorna `400`; partida inexistente retorna `404`; partida que não está em
+andamento ou não possui exatamente duas cartas por participante retorna `409`.
+
+## Histórias e padrões de projeto
+
+- **História:** como jogador, quero finalizar a rodada e ver os pontos e
+  vencedores conforme a regra selecionada. **Padrão Strategy:** as regras de
+  maior e menor soma implementam a mesma interface de pontuação, permitindo
+  trocar a regra sem alterar a rota ou o fluxo de finalização e testar cada
+  possibilidade isoladamente.
+- **História técnica:** como desenvolvedor, quero que as rotas acessem o modelo
+  por uma interface única. **Padrão Fachada:** `PokerFacade` coordena as
+  operações do modelo e oculta consultas, transações e persistência das rotas,
+  reduzindo o acoplamento entre HTTP e SQLite.
+
 ## Partidas de exemplo
 
 Em desenvolvimento, são inseridas partidas com estes nomes e estados:
@@ -203,6 +238,8 @@ O SQLite cria as tabelas automaticamente:
 - `partidas.responsavel_id`: jogador que entrou primeiro e pode iniciar a mesa.
 - `cartas`: cartas privadas distribuídas no início; cada jogador recebe duas,
   sem repetição de cartas na mesma partida.
+- `resultados`: pontos e indicador de vitória de cada participante ao finalizar
+  uma partida.
 
 O arquivo padrão de banco é `poker.db`, ignorado pelo Git.
 
@@ -219,8 +256,9 @@ Os testes cobrem cadastro e validações, hash de senha, consulta de partidas,
 integridade dos vínculos, entrada de múltiplos jogadores, consistência entre o
 contador da partida e suas participações registradas, início de partidas e
 distribuição de cartas (duas por jogador, sem repetição e sem exposição na
-resposta), além das respostas de erro dos endpoints. O teste ponta a ponta
-exercita o fluxo completo: cadastro de três jogadores, consulta e escolha de
+resposta), finalização pelas estratégias de maior e menor soma, empates,
+persistência dos resultados e respostas de erro dos endpoints. O teste de ponta
+a ponta exercita o fluxo completo: cadastro de três jogadores, consulta e escolha de
 uma partida aberta, entrada dos três jogadores com conferência do contador,
 início pelo primeiro participante, validação do estado e das cartas persistidas
 e confirmação de que a partida iniciada não aparece mais na consulta de mesas
