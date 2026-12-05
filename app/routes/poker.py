@@ -145,8 +145,10 @@ def iniciar_partida(id_partida):
 
 @poker_bp.route("/<int:id_partida>/finalizar", methods=["POST"])
 def finalizar_partida(id_partida):
-    """Calcula os pontos da rodada e retorna todos os vencedores."""
-    estrategia = request.args.get("estrategia", "maior_soma")
+    """
+    US27 e US28 - Avalia a combinação de cada jogador e retorna todos os vencedores.
+    """
+    estrategia = request.args.get("estrategia")
     try:
         dados = obter_fachada_poker().finalizar_partida(id_partida, estrategia)
     except PokerFacadeError as erro:

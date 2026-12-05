@@ -37,7 +37,9 @@ Projeto da disciplina de Engenharia de Software. Repositório:
 | US10 | Entrada de um jogador em uma partida | `POST /poker/{idPartida}/entrar?idJogador={id}` | #6 a #10 |
 | US12 | Início da partida pelo jogador responsável pela mesa | `POST /poker/{idPartida}/iniciar?idJogador={id}` | #11, #12 |
 | US13 | Criação, embaralhamento e distribuição das cartas ao iniciar | (dentro de `iniciar`) | #13 a #15 |
-| Finalizar rodada | Pontuação das mãos e definição dos vencedores (padrão Strategy) | `POST /poker/{idPartida}/finalizar` | PR #23 |
+| Finalizar rodada | Encerramento da rodada e gravação dos resultados | `POST /poker/{idPartida}/finalizar` | PR #23 |
+| US27 | Identificação da melhor combinação de cada jogador: uma estratégia por combinação (padrão Strategy) | (dentro de `finalizar`) | — |
+| US28 | Comparação das mãos por categoria, valor e kicker, com empate entre vários vencedores | (dentro de `finalizar`) | — |
 | Fachada | Acesso das rotas ao modelo por uma interface única (padrão Facade) | — | PR #23 |
 | US16 | Consulta das próprias cartas, protegida por um Proxy de proteção | `GET /poker/{idPartida}/cartas?idJogador={id}` | — |
 
@@ -64,14 +66,20 @@ Projeto da disciplina de Engenharia de Software. Repositório:
 │   ├── routes/poker.py          # Rotas HTTP: validação da requisição e tradução para JSON
 │   ├── facades/poker_facade.py  # PokerFacade: casos de uso do jogo (padrão Facade)
 │   ├── models/poker_model.py    # PokerModel: consultas e gravações no banco
-│   ├── strategies/scoring.py    # Estratégias de pontuação (padrão Strategy)
+│   ├── strategies/              # Avaliação das mãos (padrão Strategy, US27 e US28)
+│   │   ├── mao.py               #   Carta, Categoria (força 1 a 10) e ResultadoMao
+│   │   ├── combinacoes.py       #   Interface EstrategiaCombinacao e as 10 estratégias
+│   │   ├── avaliador.py         #   AvaliadorDeMao: contexto, melhor mão de 5 cartas
+│   │   ├── comparador.py        #   ComparadorDeMaos: categoria, valor e kicker
+│   │   └── apuracao.py          #   ApuracaoRodada e montagem das estratégias
 │   ├── proxies/mao_jogador.py   # Acesso às cartas privadas (padrão Proxy de proteção)
 │   └── utils/responses.py       # Formato padrão das respostas JSON
 └── tests/
     ├── conftest.py              # Aplicação e banco temporário para cada teste
     ├── test_poker.py            # Cadastro, partidas abertas, entrada e padronização
     ├── test_iniciar.py          # Início de partida e distribuição de cartas
-    ├── test_finalizar.py        # Finalização da rodada e estratégias
+    ├── test_finalizar.py        # Finalização da rodada pela API e pela Fachada
+    ├── test_avaliacao_maos.py   # US27 e US28: estratégias, avaliador, comparador e apuração
     ├── test_cartas.py           # US16: proxy, fachada, rota e privacidade das cartas
     └── test_fluxo_completo.py   # Fluxo de ponta a ponta
 ```
@@ -85,7 +93,10 @@ flowchart LR
     C[Cliente HTTP] --> R[routes/poker.py]
     R -->|única dependência| F[PokerFacade]
     F --> M[PokerModel]
-    F --> S[ScoringStrategy]
+    F --> A[ApuracaoRodada]
+    A --> AV[AvaliadorDeMao]
+    A --> CP[ComparadorDeMaos]
+    AV --> E[10 estratégias de combinação]
     F --> P[MaoJogadorProxy]
     P --> M
     M --> D[(SQLite)]
@@ -99,8 +110,8 @@ flowchart LR
   com o código HTTP adequado quando uma regra é violada.
 - **Modelo** ([app/models/poker_model.py](app/models/poker_model.py)): executa
   as consultas SQL.
-- **Estratégias** ([app/strategies/scoring.py](app/strategies/scoring.py)):
-  calculam a pontuação e escolhem os vencedores.
+- **Estratégias** ([app/strategies/](app/strategies/)): reconhecem a
+  combinação de cada mão, comparam as mãos e escolhem os vencedores.
 - **Proxies** ([app/proxies/mao_jogador.py](app/proxies/mao_jogador.py)):
   controlam o acesso às cartas privadas de cada jogador.
 
@@ -139,10 +150,13 @@ partida:
    ouros, paus e espadas), embaralhadas com `secrets.SystemRandom`.
 4. **Distribuição:** cada jogador recebe **2 cartas privadas**. Não há cartas
    comunitárias, e nenhuma carta se repete na partida.
-5. **Pontuação:** cada mão vale a soma das duas cartas: 2 a 10 pelo número,
-   J = 11, Q = 12, K = 13 e A = 14.
-6. **Vencedor:** pela estratégia escolhida, a **maior soma** (padrão) ou a
-   **menor soma**. Em caso de empate, todos os empatados vencem.
+5. **Combinação:** cada mão é avaliada pelas combinações do pôquer (royal
+   flush, straight flush, quadra, full house, flush, sequência, trinca, dois
+   pares, par e carta alta). Veja [Avaliação de mãos (Strategy)](#avaliação-de-mãos-strategy).
+   Com 2 cartas por jogador, na prática só saem **par** e **carta alta**.
+6. **Vencedor:** vence a combinação mais forte. Em combinações iguais, decidem
+   o valor e os kickers (2 a 10 pelo número, J = 11, Q = 12, K = 13 e A = 14).
+   Em caso de empate exato, todos os empatados vencem.
 
 Ciclo de vida de uma partida:
 
@@ -345,17 +359,22 @@ restrição `UNIQUE (partida_id, valor, naipe)` impede no banco que uma carta se
 repita na partida. As cartas não aparecem na resposta, que informa apenas
 quantas cada jogador recebeu.
 
-### Finalizar rodada — `POST /poker/{idPartida}/finalizar?estrategia={nome}`
+### Finalizar rodada (US27 e US28) — `POST /poker/{idPartida}/finalizar`
 
-Calcula a pontuação de cada participante, grava os resultados e muda o estado
-para `finalizada`. `estrategia` é opcional: `maior_soma` (padrão) ou
-`menor_soma`.
+Avalia a combinação de cada participante, compara as mãos, grava os
+resultados e muda o estado para `finalizada`. A apuração está descrita em
+[Avaliação de mãos (Strategy)](#avaliação-de-mãos-strategy).
 
-```text
-POST /poker/1/finalizar?estrategia=maior_soma
+O parâmetro `estrategia` é opcional e o único valor aceito é `poker`, que é o
+padrão. Os valores antigos `maior_soma` e `menor_soma` foram removidos junto
+com a pontuação por soma e agora retornam `400`. Assim, um cliente antigo não
+recebe um vencedor calculado por outra regra sem perceber.
+
+```bash
+curl -X POST "http://localhost:5000/poker/1/finalizar"
 ```
 
-Resposta `200 OK`:
+Resposta `200 OK` (Ana: K e Q; Bia: par de 5; Caio: par de 9):
 
 ```json
 {
@@ -364,23 +383,51 @@ Resposta `200 OK`:
   "dados": {
     "idPartida": 1,
     "status": "finalizada",
-    "estrategia": "maior_soma",
+    "estrategia": "poker",
     "pontuacoes": [
-      { "idJogador": 1, "nome": "Ana", "pontos": 12 },
-      { "idJogador": 2, "nome": "Bia", "pontos": 16 }
+      {
+        "idJogador": 1, "nome": "Ana", "pontos": 1, "combinacao": "Carta alta",
+        "cartas": [ { "valor": "K", "naipe": "copas" }, { "valor": "Q", "naipe": "ouros" } ],
+        "desempate": [13, 12]
+      },
+      {
+        "idJogador": 2, "nome": "Bia", "pontos": 2, "combinacao": "Par",
+        "cartas": [ { "valor": "5", "naipe": "paus" }, { "valor": "5", "naipe": "espadas" } ],
+        "desempate": [5]
+      },
+      {
+        "idJogador": 3, "nome": "Caio", "pontos": 2, "combinacao": "Par",
+        "cartas": [ { "valor": "9", "naipe": "copas" }, { "valor": "9", "naipe": "ouros" } ],
+        "desempate": [9]
+      }
     ],
     "vencedores": [
-      { "idJogador": 2, "nome": "Bia", "pontos": 16 }
+      {
+        "idJogador": 3, "nome": "Caio", "pontos": 2, "combinacao": "Par",
+        "cartas": [ { "valor": "9", "naipe": "copas" }, { "valor": "9", "naipe": "ouros" } ],
+        "desempate": [9]
+      }
     ]
   }
 }
 ```
 
+| Campo de cada jogador | Significado |
+| --- | --- |
+| `pontos` | Força da combinação, de 1 (carta alta) a 10 (royal flush). Antes era a soma das cartas. Foi mantido por compatibilidade e é o valor gravado em `resultados.pontos`. Sozinho, não decide o vencedor: em forças iguais, o `desempate` decide. |
+| `combinacao` | Nome da combinação |
+| `cartas` | Cartas que formam a mão (até 5), na ordem de importância |
+| `desempate` | Valores comparados em ordem quando as combinações são iguais |
+
+`vencedores` traz todos os empatados, com os mesmos campos. A divisão do pote
+não faz parte desta história.
+
 | Situação | HTTP | Mensagem |
 | --- | --- | --- |
-| Estratégia desconhecida | 400 | Estratégia de pontuação inválida. |
+| `estrategia` diferente de `poker` | 400 | Estratégia de pontuação inválida. |
 | Partida inexistente | 404 | Partida não encontrada. |
 | Partida que não está em andamento | 409 | Somente partidas em andamento podem ser finalizadas. |
+| Carta gravada com valor ou naipe inválido | 409 | A rodada contém uma carta inválida. |
 | Algum participante sem exatamente 2 cartas | 409 | A rodada não possui duas cartas válidas por participante. |
 
 ### US16 — `GET /poker/{idPartida}/cartas?idJogador={id}`
@@ -438,7 +485,8 @@ Outras regras:
 - A participação é verificada antes do estado da partida, como na US12. Quem
   está fora da mesa recebe `403` mesmo que a partida não tenha começado.
 - Depois da finalização, o jogador ainda pode consultar as próprias cartas
-  para conferir o resultado. A finalização já divulga os pontos de todos.
+  para conferir o resultado. A finalização já divulga as cartas e as
+  combinações de todos.
 - O jogo não tem desistência (*fold*), então não existe esse caso.
 - Não há autenticação, como nos outros endpoints: o solicitante é identificado
   pelo `idJogador`. O Proxy garante que esse jogador só recebe a própria mão.
@@ -460,29 +508,105 @@ Outras regras:
   status_code)`, e a rota só converte esse erro em resposta JSON.
 - `obter_fachada_poker()` cria uma instância por requisição e a guarda em
   `flask.g`.
-- O construtor aceita um `model` alternativo: `PokerFacade(model=...)`.
+- O construtor aceita um `model` e uma apuração alternativos:
+  `PokerFacade(model=..., apuracao=...)`.
 
 **Por que:** sem a fachada, cada rota precisaria conhecer SQL, transações e a
 ordem das validações. Com ela, as rotas dependem de uma única interface, e a
 camada HTTP fica desacoplada do SQLite. Mudanças na persistência não afetam as
 rotas.
 
-### Strategy — pontuação e vencedor da rodada
+### Avaliação de mãos (Strategy)
 
-**Onde:** [app/strategies/scoring.py](app/strategies/scoring.py)
+Implementa a US27 (identificar a melhor combinação) e a US28 (comparar as
+mãos e definir o vencedor). Substitui a pontuação por soma das cartas, que foi
+removida.
+
+**Onde:** [app/strategies/](app/strategies/)
+
+**Combinações, da mais forte para a mais fraca, e desempate:**
+
+| Força | Combinação | Regra | Ordem de desempate |
+| ---: | --- | --- | --- |
+| 10 | Royal flush | A-K-Q-J-10 do mesmo naipe | (sempre empata) |
+| 9 | Straight flush | 5 cartas em sequência do mesmo naipe | Carta mais alta da sequência |
+| 8 | Quadra | 4 cartas do mesmo valor | Valor da quadra, kicker |
+| 7 | Full house | Trinca + par | Valor da trinca, valor do par |
+| 6 | Flush | 5 cartas do mesmo naipe | As 5 cartas, da maior para a menor |
+| 5 | Sequência | 5 cartas em sequência, naipes variados | Carta mais alta da sequência |
+| 4 | Trinca | 3 cartas do mesmo valor | Valor da trinca, 2 kickers |
+| 3 | Dois pares | 2 pares diferentes | Par maior, par menor, kicker |
+| 2 | Par | 2 cartas do mesmo valor | Valor do par, 3 kickers |
+| 1 | Carta alta | Nenhuma das anteriores | As cartas, da maior para a menor |
+
+Regras especiais:
+
+- O Ás vale alto (10-J-Q-K-A) e baixo (A-2-3-4-5). Na sequência A-2-3-4-5, a
+  carta mais alta é o 5, então ela perde para 2-3-4-5-6.
+- Não existe sequência "dando a volta" (Q-K-A-2-3).
+- Com mais de 5 cartas, o avaliador testa todas as combinações de 5 e fica
+  com a mais forte. Por exemplo, em 7 cartas, duas trincas viram full house,
+  três pares viram dois pares (os 2 maiores e o melhor kicker), e um flush com
+  uma sequência separada vira flush. Com 5 cartas ou menos, avalia as cartas
+  disponíveis.
+- Se a categoria e todos os valores de desempate forem iguais, há empate, e
+  todos os empatados são vencedores.
 
 **Participantes do padrão:**
 
-| Papel | Classe |
-| --- | --- |
-| Estratégia (abstração) | `ScoringStrategy` (ABC): `calcular_pontuacoes` e o método abstrato `selecionar_vencedores` |
-| Estratégias concretas | `MaiorSomaStrategy` (`maior_soma`) e `MenorSomaStrategy` (`menor_soma`) |
-| Contexto | `PokerFacade.finalizar_partida`, que escolhe a estratégia pelo parâmetro `estrategia` no registro `ESTRATEGIAS_PONTUACAO` e a usa sem `if/else` |
+| Papel | Classe | Arquivo |
+| --- | --- | --- |
+| Estratégia (interface) | `EstrategiaCombinacao` (ABC): `categoria` e `avaliar(cartas)`, que retorna `ResultadoMao` ou `None` | [combinacoes.py](app/strategies/combinacoes.py) |
+| Estratégias concretas (10) | `RoyalFlush`, `StraightFlush`, `Quadra`, `FullHouse`, `Flush`, `Sequencia`, `Trinca`, `DoisPares`, `Par`, `CartaAlta` | [combinacoes.py](app/strategies/combinacoes.py) |
+| Contexto | `AvaliadorDeMao`: recebe a lista de estratégias, ordena da mais forte para a mais fraca e devolve a primeira que reconhecer a mão (melhor mão de 5 cartas) | [avaliador.py](app/strategies/avaliador.py) |
+| Resultado | `ResultadoMao`: `categoria` (enum `Categoria`, com a força), `cartas` e `desempate`; `Carta`: valor, naipe e peso | [mao.py](app/strategies/mao.py) |
+| Comparador | `ComparadorDeMaos`: `comparar(a, b)` no contrato de um `Comparator` (negativo, zero ou positivo) e compatível com `functools.cmp_to_key` | [comparador.py](app/strategies/comparador.py) |
+| Apuração | `ApuracaoRodada`: avalia cada jogador e devolve as mãos e todos os vencedores. `criar_apuracao_padrao()` é o único lugar que instancia as 10 estratégias | [apuracao.py](app/strategies/apuracao.py) |
+| Cliente | `PokerFacade.finalizar_partida`, que recebe a apuração injetada | [poker_facade.py](app/facades/poker_facade.py) |
 
-**Por que:** as regras de vitória implementam a mesma interface. Assim, dá
-para trocar a regra sem mudar a rota nem o fluxo de finalização, e testar cada
-regra isoladamente. Uma nova regra exige só uma subclasse e uma entrada no
-registro `ESTRATEGIAS_PONTUACAO`.
+```mermaid
+classDiagram
+    class EstrategiaCombinacao {
+        <<interface>>
+        categoria
+        avaliar(cartas) ResultadoMao?
+    }
+    EstrategiaCombinacao <|.. RoyalFlush
+    EstrategiaCombinacao <|.. StraightFlush
+    EstrategiaCombinacao <|.. Quadra
+    EstrategiaCombinacao <|.. FullHouse
+    EstrategiaCombinacao <|.. Flush
+    EstrategiaCombinacao <|.. Sequencia
+    EstrategiaCombinacao <|.. Trinca
+    EstrategiaCombinacao <|.. DoisPares
+    EstrategiaCombinacao <|.. Par
+    EstrategiaCombinacao <|.. CartaAlta
+    AvaliadorDeMao o-- EstrategiaCombinacao : estratégias injetadas
+    ApuracaoRodada --> AvaliadorDeMao
+    ApuracaoRodada --> ComparadorDeMaos
+    PokerFacade --> ApuracaoRodada
+```
+
+**Por que:** cada combinação do pôquer é uma regra própria. Em vez de uma
+única função com uma cadeia de `if/else`, cada regra vira uma estratégia
+isolada, com uma classe de teste só para ela. Uma regra pode ser corrigida ou
+substituída sem mexer nas outras, e uma nova combinação só exige uma classe
+nova na lista de `criar_apuracao_padrao()`. O contexto (`AvaliadorDeMao`) não
+conhece nenhuma combinação. Ele percorre as estratégias da mais forte para a
+mais fraca e usa a primeira que responder, sem `if/else` nem `switch` por
+categoria. O desempate também não depende de condicionais por categoria: cada
+estratégia devolve seus valores já na ordem da regra, e o comparador só
+compara a força e depois esses valores, posição a posição.
+
+**Exemplo de apuração** (as mesmas mãos da [resposta de finalizar](#finalizar-rodada-us27-e-us28--post-pokeridpartidafinalizar)):
+
+| Jogador | Cartas | Combinação | Desempate | Resultado |
+| --- | --- | --- | --- | --- |
+| Ana | K♥ Q♦ | Carta alta | 13, 12 | |
+| Bia | 5♣ 5♠ | Par | 5 | |
+| Caio | 9♥ 9♦ | Par | 9 | **Vencedor**: par, como Bia, mas o 9 vence o 5 |
+
+Pela soma antiga, Ana venceria (25 pontos contra 10 e 18).
 
 ### Proxy de proteção — acesso às cartas privadas (US16)
 
@@ -530,7 +654,7 @@ As tabelas são criadas automaticamente na primeira conexão
 | `partidas` | nome, participantes, capacidade (padrão 6), estado, `responsavel_id` | `responsavel_id` → `jogadores` |
 | `participantes` | vínculo jogador ↔ partida | chave primária (`partida_id`, `jogador_id`) impede entrada duplicada; exclusão em cascata |
 | `cartas` | valor, naipe e posição (1 ou 2) de cada carta privada | `UNIQUE (partida_id, valor, naipe)`: carta não se repete na partida |
-| `resultados` | pontos e indicador de vencedor por participante | chave primária (`partida_id`, `jogador_id`) |
+| `resultados` | pontos (força da combinação, 1 a 10) e indicador de vencedor por participante | chave primária (`partida_id`, `jogador_id`) |
 
 Bancos criados antes da coluna `responsavel_id` recebem essa coluna
 automaticamente.
@@ -557,14 +681,15 @@ python -m pip install -r requirements.txt
 python -m pytest -q
 ```
 
-Resultado atual: **82 testes, todos aprovados.** Cada teste usa uma aplicação
+Resultado atual: **187 testes, todos aprovados.** Cada teste usa uma aplicação
 nova com banco SQLite temporário ([tests/conftest.py](tests/conftest.py)).
 
 | Arquivo | O que cobre |
 | --- | --- |
 | [tests/test_poker.py](tests/test_poker.py) | US01 (sucesso, hash da senha, corpo inválido, campos obrigatórios, e-mail inválido, senha curta, e-mail duplicado); US09 (lista vazia, listagem, filtro de mesas cheias e fechadas, carga idempotente dos exemplos); US10 (vínculo e contador, entrada duplicada, `idJogador` inválido, partida inexistente, mesa lotada ou fechada); migração de `responsavel_id`; padronização das respostas (`/poker/status`, 404, 405) |
 | [tests/test_iniciar.py](tests/test_iniciar.py) | US12 e US13: duas cartas por jogador sem repetição e sem exposição na resposta; partida inexistente (404); jogador inexistente (404); solicitante não responsável (403); menos de 2 participantes (409); partida já iniciada (409) |
-| [tests/test_finalizar.py](tests/test_finalizar.py) | Finalização com cada estratégia e gravação dos resultados; empate com vários vencedores; estratégia inválida (400); rodada sem duas cartas por jogador (409); teste unitário das classes `MaiorSomaStrategy` e `MenorSomaStrategy` |
+| [tests/test_finalizar.py](tests/test_finalizar.py) | Finalização pela API: combinação, cartas e desempate de cada jogador, gravação dos resultados; 3 jogadores; empate com vários vencedores; regressões em que a soma apontaria outro vencedor; `estrategia` inválida, inclusive `maior_soma` e `menor_soma` (400); carta inválida e rodada sem duas cartas (409); Fachada delegando à apuração injetada |
+| [tests/test_avaliacao_maos.py](tests/test_avaliacao_maos.py) | US27 e US28, sem banco: uma classe de teste por estratégia (reconhece, rejeita mãos parecidas, desempate); `AvaliadorDeMao` (ordem das estratégias, estratégias injetadas, melhor mão de 5 entre 7 cartas, Ás alto e baixo, sem volta, duas trincas, três pares, flush com sequência separada, royal antes de straight flush); `ComparadorDeMaos` (categoria, valor, kickers, dois pares, full house, A-2-3-4-5 contra 2-3-4-5-6, empate exato); `ApuracaoRodada` (3 jogadores, empate, regressão da soma) |
 | [tests/test_cartas.py](tests/test_cartas.py) | US16: Proxy (libera ao dono; bloqueia outro jogador, jogador fora da partida e participante de outra partida, sem consultar o banco); consulta do modelo filtrada pelo dono; Fachada (cartas corretas, consulta após a finalização, 404 de partida e de jogador, 403, 409 de partida não iniciada e de rodada sem cartas); rota com a Fachada mockada (200 com o JSON esperado, cada erro, `idJogador` inválido, 405); privacidade com 3 jogadores e integração com a distribuição da US13 |
 | [tests/test_fluxo_completo.py](tests/test_fluxo_completo.py) | Ponta a ponta: cadastro de 3 jogadores, consulta de mesas, entrada dos 3 com conferência do contador, início pelo responsável, verificação das cartas gravadas, saída da mesa da lista de abertas e finalização |
 
@@ -584,7 +709,7 @@ python -m coverage run --branch --source=app -m pytest -q
 python -m coverage report -m
 ```
 
-Medição de 05/12/2026, antes da US16: **95%** no total. Por módulo: fachada 94%, estratégias
+Medição de 05/12/2026, antes da US16, da US27 e da US28: **95%** no total. Por módulo: fachada 94%, estratégias
 95%, modelo 100% e rotas 98%.
 
 ## Organização do trabalho
@@ -602,12 +727,13 @@ O desenvolvimento foi dividido em issues e integrado por pull requests:
 | 3. Início e distribuição | #11 a #15 e #21 (PR #22) | US12, baralho, embaralhamento, distribuição sem repetição (US13) e testes |
 | 4. Padrões de projeto | PR #23 | Fachada, Strategy, finalização da rodada, testes de início, de finalização e de ponta a ponta |
 | 5. Consulta das cartas | — | US16 com Proxy de proteção e testes |
+| 6. Avaliação da mão (Épico 7) | — | US27 e US28 com Strategy (uma estratégia por combinação), comparador, apuração e testes; remoção da pontuação por soma |
 
 Contribuições de cada membro (registradas no Git ou informadas pela equipe):
 
 | Membro (GitHub) | Contribuição |
 | --- | --- |
-| lvds1999-spec (Lucas Vinícius) | Estrutura inicial, US01, US09 e US10 (issues #1 a #10), tabelas e partidas de exemplo, README, testes de início de partida e de ponta a ponta; US16 (consulta das próprias cartas) com o padrão Proxy de proteção e seus testes |
+| lvds1999-spec (Lucas Vinícius) | Estrutura inicial, US01, US09 e US10 (issues #1 a #10), tabelas e partidas de exemplo, README, testes de início de partida e de ponta a ponta; US16 (consulta das próprias cartas) com o padrão Proxy de proteção e seus testes; US27 e US28 (avaliação e comparação de mãos) com o padrão Strategy e seus testes |
 | ravigalindo (Ravi Ferreira Galindo) | US12 e US13 (issue #21, PR #22); Fachada, Strategy, modelo e finalização da rodada com testes (PR #23) |
 | FellypeMeneses | Apoio e supervisão de parte do desenvolvimento, sem commits em seu nome; revisão e merge do PR #22 |
 
@@ -616,14 +742,16 @@ Histórias com padrão de projeto e o membro responsável:
 | Membro | História | Padrão de projeto |
 | --- | --- | --- |
 | ravigalindo (Ravi Ferreira Galindo) | Acesso das rotas ao modelo (todas as histórias) | Facade |
-| ravigalindo (Ravi Ferreira Galindo) | Finalizar rodada | Strategy |
+| ravigalindo (Ravi Ferreira Galindo) | Finalizar rodada (primeira versão, por soma; substituída pela US27 e US28) | Strategy |
+| lvds1999-spec (Lucas Vinícius) | US27 e US28 — Avaliação e comparação de mãos | Strategy |
 | lvds1999-spec (Lucas Vinícius) | US16 — Visualizar as próprias cartas | Proxy de proteção |
 
 ## Limitações conhecidas
 
-- **Pontuação:** a pontuação usa a soma das cartas. Ainda não há avaliação das
-  combinações do pôquer (par, trinca, sequência, flush etc.) nem critério de
-  desempate por kicker.
+- **Combinações possíveis:** cada jogador tem só 2 cartas e não há cartas
+  comunitárias. Por isso, numa partida real só saem **par** e **carta alta**.
+  As outras 8 combinações estão implementadas e testadas com mãos de 5 e 7
+  cartas, prontas para quando houver cartas comunitárias.
 - **Mesa:** não há endpoint para criar mesas. O responsável é o primeiro jogador
   que entra, e as mesas vêm das partidas de exemplo ou são inseridas direto no
   banco.
