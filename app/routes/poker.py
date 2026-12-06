@@ -161,6 +161,50 @@ def finalizar_partida(id_partida):
     )
 
 
+@poker_bp.route("/<int:id_partida>/revelar", methods=["POST"])
+def revelar_cartas_mesa(id_partida):
+    """
+    US23 e US24 - Revela o flop e depois o turn, uma etapa por chamada.
+    """
+    id_jogador_param = request.args.get("idJogador")
+    if not id_jogador_param or not re.fullmatch(r"[0-9]+", id_jogador_param) \
+            or int(id_jogador_param) <= 0:
+        return error_response(
+            "O parâmetro de consulta 'idJogador' é obrigatório e deve ser um inteiro positivo.",
+            status_code=400
+        )
+
+    try:
+        dados = obter_fachada_poker().revelar_proxima_etapa(
+            id_partida, int(id_jogador_param)
+        )
+    except PokerFacadeError as erro:
+        return error_response(erro.mensagem, status_code=erro.status_code)
+
+    return success_response(
+        dados=dados,
+        mensagem="Cartas da mesa reveladas com sucesso.",
+        status_code=200
+    )
+
+
+@poker_bp.route("/<int:id_partida>/mesa", methods=["GET"])
+def consultar_mesa(id_partida):
+    """
+    US23 e US24 - Etapa atual da mão e cartas comunitárias reveladas.
+    """
+    try:
+        dados = obter_fachada_poker().consultar_mesa(id_partida)
+    except PokerFacadeError as erro:
+        return error_response(erro.mensagem, status_code=erro.status_code)
+
+    return success_response(
+        dados=dados,
+        mensagem="Cartas da mesa recuperadas com sucesso.",
+        status_code=200
+    )
+
+
 @poker_bp.route("/<int:id_partida>/cartas", methods=["GET"])
 def consultar_cartas(id_partida):
     """
