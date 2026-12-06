@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS partidas (
     capacidade INTEGER NOT NULL DEFAULT 6,
     status TEXT NOT NULL DEFAULT 'aberta',
     responsavel_id INTEGER REFERENCES jogadores (id) ON DELETE SET NULL,
+    etapa TEXT NOT NULL DEFAULT 'pre_flop',
     criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -39,6 +40,16 @@ CREATE TABLE IF NOT EXISTS cartas (
     UNIQUE (partida_id, valor, naipe),
     FOREIGN KEY (partida_id, jogador_id)
         REFERENCES participantes (partida_id, jogador_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS cartas_mesa (
+    partida_id INTEGER NOT NULL,
+    valor TEXT NOT NULL,
+    naipe TEXT NOT NULL,
+    posicao INTEGER NOT NULL CHECK (posicao BETWEEN 1 AND 5),
+    PRIMARY KEY (partida_id, posicao),
+    UNIQUE (partida_id, valor, naipe),
+    FOREIGN KEY (partida_id) REFERENCES partidas (id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS resultados (
@@ -73,6 +84,11 @@ def create_tables(conn):
             ADD COLUMN responsavel_id INTEGER
             REFERENCES jogadores (id) ON DELETE SET NULL
             """
+        )
+    # Etapa da mão (pre_flop, flop, turn) para bancos anteriores às US23 e US24.
+    if "etapa" not in colunas_partidas:
+        conn.execute(
+            "ALTER TABLE partidas ADD COLUMN etapa TEXT NOT NULL DEFAULT 'pre_flop'"
         )
     conn.commit()
 

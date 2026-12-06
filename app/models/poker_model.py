@@ -28,7 +28,7 @@ class PokerModel:
 
     def buscar_partida(self, partida_id):
         return self.connection.execute(
-            "SELECT id, participantes, capacidade, status, responsavel_id "
+            "SELECT id, participantes, capacidade, status, responsavel_id, etapa "
             "FROM partidas WHERE id = ?",
             (partida_id,)
         ).fetchone()
@@ -110,6 +110,26 @@ class PokerModel:
             """,
             (partida_id, jogador_id)
         ).fetchall()
+
+    def listar_cartas_mesa(self, partida_id):
+        """Cartas comunitárias já reveladas, na ordem em que foram viradas."""
+        return self.connection.execute(
+            "SELECT valor, naipe FROM cartas_mesa WHERE partida_id = ? ORDER BY posicao",
+            (partida_id,)
+        ).fetchall()
+
+    def salvar_carta_mesa(self, partida_id, valor, naipe, posicao):
+        self.connection.execute(
+            "INSERT INTO cartas_mesa (partida_id, valor, naipe, posicao) "
+            "VALUES (?, ?, ?, ?)",
+            (partida_id, valor, naipe, posicao)
+        )
+
+    def atualizar_etapa(self, partida_id, etapa):
+        self.connection.execute(
+            "UPDATE partidas SET etapa = ? WHERE id = ?",
+            (etapa, partida_id)
+        )
 
     def salvar_resultados(self, partida_id, pontuacoes, vencedores):
         for jogador_id, pontos in pontuacoes.items():

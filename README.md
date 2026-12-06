@@ -42,6 +42,7 @@ Projeto da disciplina de Engenharia de Software. Repositório:
 | US28 | Comparação das mãos por categoria, valor e kicker, com empate entre vários vencedores | (dentro de `finalizar`) | — |
 | Fachada | Acesso das rotas ao modelo por uma interface única (padrão Facade) | — | PR #23 |
 | US16 | Consulta das próprias cartas, protegida por um Proxy de proteção | `GET /poker/{idPartida}/cartas?idJogador={id}` | — |
+| US23 e US24 | Revelação do flop (3 cartas) e do turn (1 carta), controlada por etapas (padrão State); a finalização passa a combinar as cartas privadas com as da mesa | `POST /poker/{idPartida}/revelar?idJogador={id}`, `GET /poker/{idPartida}/mesa` | — |
 
 ## Tecnologias
 
@@ -73,6 +74,7 @@ Projeto da disciplina de Engenharia de Software. Repositório:
 │   │   ├── comparador.py        #   ComparadorDeMaos: categoria, valor e kicker
 │   │   └── apuracao.py          #   ApuracaoRodada e montagem das estratégias
 │   ├── proxies/mao_jogador.py   # Acesso às cartas privadas (padrão Proxy de proteção)
+│   ├── states/etapas_mao.py     # Etapas da mão e cartas da mesa (padrão State, US23 e US24)
 │   └── utils/responses.py       # Formato padrão das respostas JSON
 └── tests/
     ├── conftest.py              # Aplicação e banco temporário para cada teste
@@ -81,6 +83,8 @@ Projeto da disciplina de Engenharia de Software. Repositório:
     ├── test_finalizar.py        # Finalização da rodada pela API e pela Fachada
     ├── test_avaliacao_maos.py   # US27 e US28: estratégias, avaliador, comparador e apuração
     ├── test_cartas.py           # US16: proxy, fachada, rota e privacidade das cartas
+    ├── test_etapas_mao.py       # US23 e US24: estados e contexto do State, sem banco
+    ├── test_revelar_mesa.py     # US23 e US24: fachada, finalização com a mesa e rotas
     └── test_fluxo_completo.py   # Fluxo de ponta a ponta
 ```
 
@@ -99,6 +103,8 @@ flowchart LR
     AV --> E[10 estratégias de combinação]
     F --> P[MaoJogadorProxy]
     P --> M
+    F --> S[MesaComunitaria]
+    S --> ET[Etapas: PreFlop, Flop, Turn]
     M --> D[(SQLite)]
 ```
 
@@ -114,6 +120,9 @@ flowchart LR
   combinação de cada mão, comparam as mãos e escolhem os vencedores.
 - **Proxies** ([app/proxies/mao_jogador.py](app/proxies/mao_jogador.py)):
   controlam o acesso às cartas privadas de cada jogador.
+- **Estados** ([app/states/etapas_mao.py](app/states/etapas_mao.py)):
+  controlam a etapa da mão (pré-flop, flop, turn) e quantas cartas da mesa
+  cada etapa revela.
 
 ## Como executar
 
@@ -148,12 +157,16 @@ partida:
 2. **Início:** só o responsável pode iniciar, com no mínimo **2** participantes.
 3. **Baralho:** 52 cartas (valores 2 a 10, J, Q, K, A em quatro naipes: copas,
    ouros, paus e espadas), embaralhadas com `secrets.SystemRandom`.
-4. **Distribuição:** cada jogador recebe **2 cartas privadas**. Não há cartas
-   comunitárias, e nenhuma carta se repete na partida.
+4. **Distribuição:** cada jogador recebe **2 cartas privadas**. Depois, o
+   responsável revela as cartas comunitárias por etapa: o **flop** (3 cartas,
+   US23) e o **turn** (1 carta, US24). Nenhuma carta se repete na partida,
+   nem entre as mãos e a mesa. O river ainda não foi implementado.
 5. **Combinação:** cada mão é avaliada pelas combinações do pôquer (royal
    flush, straight flush, quadra, full house, flush, sequência, trinca, dois
    pares, par e carta alta). Veja [Avaliação de mãos (Strategy)](#avaliação-de-mãos-strategy).
-   Com 2 cartas por jogador, na prática só saem **par** e **carta alta**.
+   Cada jogador é avaliado com as 2 cartas privadas mais as cartas da mesa
+   já reveladas (até 6 cartas). Sem cartas na mesa, só saem **par** e
+   **carta alta**.
 6. **Vencedor:** vence a combinação mais forte. Em combinações iguais, decidem
    o valor e os kickers (2 a 10 pelo número, J = 11, Q = 12, K = 13 e A = 14).
    Em caso de empate exato, todos os empatados vencem.
@@ -163,6 +176,15 @@ Ciclo de vida de uma partida:
 ```text
 aberta ──(iniciar)──> em_andamento ──(finalizar)──> finalizada
 ```
+
+Etapas da mão, enquanto a partida está `em_andamento` (US23 e US24):
+
+```text
+pre_flop ──(revelar: 3 cartas)──> flop ──(revelar: 1 carta)──> turn
+```
+
+A finalização pode acontecer em qualquer etapa e usa as cartas da mesa
+reveladas até ali.
 
 ## Endpoints
 
@@ -191,6 +213,8 @@ Resumo:
 | `POST` | `/poker/{idPartida}/iniciar?idJogador={id}` | US12 e US13 |
 | `POST` | `/poker/{idPartida}/finalizar?estrategia={nome}` | Finalizar rodada |
 | `GET` | `/poker/{idPartida}/cartas?idJogador={id}` | US16 |
+| `POST` | `/poker/{idPartida}/revelar?idJogador={id}` | US23 e US24 |
+| `GET` | `/poker/{idPartida}/mesa` | US23 e US24 |
 
 Erros gerais: rota inexistente retorna `404` e método não permitido retorna
 `405`, ambos no formato JSON acima.
@@ -465,9 +489,10 @@ Resposta `200 OK`:
 | `cartas` | Somente as cartas do próprio jogador, na ordem em que foram distribuídas. Valor e naipe usam o mesmo formato gravado pela US13. |
 | `rodada` | Sempre `1`, porque a modalidade tem uma única rodada por partida |
 
-A resposta não tem `cartasComunitarias` porque a modalidade não usa cartas
-comunitárias. As cartas do baralho que não foram distribuídas não são gravadas
-na US13, então não podem ser expostas.
+A resposta traz só a mão privada. As cartas comunitárias, que são públicas,
+ficam em [`GET /poker/{idPartida}/mesa`](#us23-e-us24--get-pokeridpartidamesa).
+As cartas do baralho que não foram distribuídas não são gravadas, então não
+podem ser expostas.
 
 As verificações são feitas nesta ordem:
 
@@ -490,6 +515,76 @@ Outras regras:
 - O jogo não tem desistência (*fold*), então não existe esse caso.
 - Não há autenticação, como nos outros endpoints: o solicitante é identificado
   pelo `idJogador`. O Proxy garante que esse jogador só recebe a própria mão.
+
+### US23 e US24 — `POST /poker/{idPartida}/revelar?idJogador={id}`
+
+> US23: Como sistema, gostaria de revelar as cartas do flop após o
+> encerramento da primeira rodada de apostas, para permitir a continuação da mão.
+>
+> US24: Como sistema, gostaria de revelar a carta do turn após a rodada
+> correspondente de apostas, para continuar a partida.
+
+Cada chamada avança uma etapa: a primeira revela o flop (3 cartas) e a segunda
+revela o turn (1 carta). Só o responsável pela mesa (que faz o papel de dealer)
+pode revelar. As cartas saem do baralho restante: as 52 cartas menos as que
+estão nas mãos dos jogadores e na mesa.
+
+```bash
+curl -X POST "http://localhost:5000/poker/1/revelar?idJogador=1"
+```
+
+Resposta `200 OK` (flop):
+
+```json
+{
+  "sucesso": true,
+  "mensagem": "Cartas da mesa reveladas com sucesso.",
+  "dados": {
+    "idPartida": 1,
+    "etapa": "flop",
+    "cartasReveladas": [
+      { "valor": "10", "naipe": "espadas" },
+      { "valor": "9", "naipe": "espadas" },
+      { "valor": "8", "naipe": "espadas" }
+    ],
+    "cartasComunitarias": [ "...as mesmas 3 cartas..." ]
+  }
+}
+```
+
+| Campo | Significado |
+| --- | --- |
+| `etapa` | Etapa depois da revelação: `flop` ou `turn` |
+| `cartasReveladas` | Cartas viradas nesta chamada |
+| `cartasComunitarias` | Todas as cartas da mesa até agora, na ordem em que foram viradas |
+
+As verificações são feitas nesta ordem:
+
+| Situação | HTTP | Mensagem |
+| --- | --- | --- |
+| `idJogador` ausente, não numérico ou zero | 400 | O parâmetro de consulta 'idJogador' é obrigatório e deve ser um inteiro positivo. |
+| Partida inexistente | 404 | Partida não encontrada. |
+| Jogador inexistente | 404 | Jogador não encontrado. |
+| Solicitante não é o responsável | 403 | Somente o responsável pela partida (dealer) pode revelar as cartas da mesa. |
+| Partida aberta ou finalizada | 409 | Somente partidas em andamento podem revelar cartas da mesa. |
+| Turn já revelado | 409 | O turn já foi revelado; não há mais cartas comunitárias a revelar. |
+
+### US23 e US24 — `GET /poker/{idPartida}/mesa`
+
+Mostra a etapa atual e as cartas da mesa, que são públicas para todos.
+
+```json
+{
+  "sucesso": true,
+  "mensagem": "Cartas da mesa recuperadas com sucesso.",
+  "dados": { "idPartida": 1, "etapa": "pre_flop", "cartasComunitarias": [] }
+}
+```
+
+| Situação | HTTP | Mensagem |
+| --- | --- | --- |
+| Partida inexistente | 404 | Partida não encontrada. |
+| Partida ainda aberta | 409 | A partida ainda não foi iniciada; as cartas não foram distribuídas. |
 
 ## Padrões de projeto
 
@@ -643,6 +738,47 @@ restringir o acesso a um objeto, não acrescentar comportamento a ele. Com o
 Proxy, a regra fica isolada e é testada sem banco (com um modelo falso). Uma
 mudança na política de acesso só altera o proxy.
 
+### State — etapas da mão e cartas da mesa (US23 e US24)
+
+**Onde:** [app/states/etapas_mao.py](app/states/etapas_mao.py)
+
+**Participantes do padrão:**
+
+| Papel | Classe |
+| --- | --- |
+| Estado (interface) | `EtapaMao` (ABC): `nome`, `cartas_reveladas_ao_entrar`, `avancar(mesa)` e o método abstrato `proxima_etapa()` |
+| Estados concretos | `PreFlop` (nenhuma carta na mesa), `Flop` (entra virando 3 cartas, US23) e `Turn` (entra virando 1 carta, US24; não tem próxima etapa e lança `EtapaEncerradaError`) |
+| Contexto | `MesaComunitaria`: guarda a etapa atual, as cartas reveladas e o baralho restante (embaralhado pela função injetada) e delega `avancar()` à etapa atual |
+| Cliente | `PokerFacade.revelar_proxima_etapa`, que monta o contexto a partir do banco (`obter_etapa(nome)`), grava as cartas novas e a nova etapa, e converte `EtapaEncerradaError` em `PokerFacadeError` com status `409` |
+
+```mermaid
+stateDiagram-v2
+    [*] --> PreFlop: iniciar
+    PreFlop --> Flop: revelar (3 cartas) — US23
+    Flop --> Turn: revelar (1 carta) — US24
+    Turn --> Turn: revelar → 409
+```
+
+**Por que:** o que "revelar" faz depende da etapa em que a mão está: no
+pré-flop vira 3 cartas, no flop vira 1, e no turn não pode virar mais nada. Sem
+o State, isso viraria um `if/elif` por etapa dentro da fachada, que cresceria a
+cada etapa nova e misturaria a regra de transição com banco e transação. Com o
+State, cada etapa é uma classe pequena que só sabe qual é a próxima e quantas
+cartas vira. O contexto e a fachada não têm nenhum condicional por etapa. Uma
+transição inválida (revelar depois do turn) é recusada pelo próprio estado, e
+não por uma checagem espalhada. Para incluir o river (US25), basta criar uma
+classe `River` e fazer `Turn.proxima_etapa()` devolvê-la, sem mexer no contexto,
+na fachada nem nas rotas. Como os estados não acessam o banco, eles são testados
+isoladamente ([tests/test_etapas_mao.py](tests/test_etapas_mao.py)).
+
+A etapa é gravada pelo nome (coluna `partidas.etapa`) e recriada a cada
+requisição com `obter_etapa`, porque a API não mantém objetos entre requisições.
+
+Junto com essa história, o embaralhamento passou a ser injetável:
+`PokerFacade(embaralhar=...)` recebe a função usada na distribuição das cartas
+privadas e na revelação da mesa (padrão: `SystemRandom().shuffle`). Os testes
+usam uma função que não embaralha e conferem cartas exatas.
+
 ## Banco de dados
 
 As tabelas são criadas automaticamente na primeira conexão
@@ -651,13 +787,14 @@ As tabelas são criadas automaticamente na primeira conexão
 | Tabela | Conteúdo | Restrições principais |
 | --- | --- | --- |
 | `jogadores` | nome, e-mail, hash da senha | `email` único |
-| `partidas` | nome, participantes, capacidade (padrão 6), estado, `responsavel_id` | `responsavel_id` → `jogadores` |
+| `partidas` | nome, participantes, capacidade (padrão 6), estado, `responsavel_id`, `etapa` (`pre_flop`, `flop` ou `turn`) | `responsavel_id` → `jogadores` |
 | `participantes` | vínculo jogador ↔ partida | chave primária (`partida_id`, `jogador_id`) impede entrada duplicada; exclusão em cascata |
 | `cartas` | valor, naipe e posição (1 ou 2) de cada carta privada | `UNIQUE (partida_id, valor, naipe)`: carta não se repete na partida |
+| `cartas_mesa` | valor, naipe e posição (1 a 5) de cada carta comunitária revelada | chave primária (`partida_id`, `posicao`); `UNIQUE (partida_id, valor, naipe)` |
 | `resultados` | pontos (força da combinação, 1 a 10) e indicador de vencedor por participante | chave primária (`partida_id`, `jogador_id`) |
 
-Bancos criados antes da coluna `responsavel_id` recebem essa coluna
-automaticamente.
+Bancos criados antes das colunas `responsavel_id` e `etapa` recebem essas
+colunas automaticamente.
 
 ### Partidas de exemplo
 
@@ -681,7 +818,7 @@ python -m pip install -r requirements.txt
 python -m pytest -q
 ```
 
-Resultado atual: **187 testes, todos aprovados.** Cada teste usa uma aplicação
+Resultado atual: **236 testes, todos aprovados.** Cada teste usa uma aplicação
 nova com banco SQLite temporário ([tests/conftest.py](tests/conftest.py)).
 
 | Arquivo | O que cobre |
@@ -691,6 +828,8 @@ nova com banco SQLite temporário ([tests/conftest.py](tests/conftest.py)).
 | [tests/test_finalizar.py](tests/test_finalizar.py) | Finalização pela API: combinação, cartas e desempate de cada jogador, gravação dos resultados; 3 jogadores; empate com vários vencedores; regressões em que a soma apontaria outro vencedor; `estrategia` inválida, inclusive `maior_soma` e `menor_soma` (400); carta inválida e rodada sem duas cartas (409); Fachada delegando à apuração injetada |
 | [tests/test_avaliacao_maos.py](tests/test_avaliacao_maos.py) | US27 e US28, sem banco: uma classe de teste por estratégia (reconhece, rejeita mãos parecidas, desempate); `AvaliadorDeMao` (ordem das estratégias, estratégias injetadas, melhor mão de 5 entre 7 cartas, Ás alto e baixo, sem volta, duas trincas, três pares, flush com sequência separada, royal antes de straight flush); `ComparadorDeMaos` (categoria, valor, kickers, dois pares, full house, A-2-3-4-5 contra 2-3-4-5-6, empate exato); `ApuracaoRodada` (3 jogadores, empate, regressão da soma) |
 | [tests/test_cartas.py](tests/test_cartas.py) | US16: Proxy (libera ao dono; bloqueia outro jogador, jogador fora da partida e participante de outra partida, sem consultar o banco); consulta do modelo filtrada pelo dono; Fachada (cartas corretas, consulta após a finalização, 404 de partida e de jogador, 403, 409 de partida não iniciada e de rodada sem cartas); rota com a Fachada mockada (200 com o JSON esperado, cada erro, `idJogador` inválido, 405); privacidade com 3 jogadores e integração com a distribuição da US13 |
+| [tests/test_etapas_mao.py](tests/test_etapas_mao.py) | US23 e US24, sem banco: criação dos estados pelo nome, transições (pré-flop → flop → turn), recusa depois do turn sem alterar a mesa, retomada a partir de uma etapa gravada, baralho embaralhado pela função injetada, cartas sem repetição, limite de 5 cartas e baralho restante |
+| [tests/test_revelar_mesa.py](tests/test_revelar_mesa.py) | US23 e US24 pela Fachada: distribuição previsível com embaralhamento injetado, flop e turn gravados com posição e etapa, 409 depois do turn, mesa sem repetir cartas das mãos (6 jogadores, embaralhamento real), 403, 404 de partida e de jogador, 409 de partida aberta e finalizada; finalização com as cartas da mesa (flush contra straight flush); consulta da mesa; rotas `revelar` e `mesa` (200, 400, 403, 404, 405, 409); migração da coluna `etapa` |
 | [tests/test_fluxo_completo.py](tests/test_fluxo_completo.py) | Ponta a ponta: cadastro de 3 jogadores, consulta de mesas, entrada dos 3 com conferência do contador, início pelo responsável, verificação das cartas gravadas, saída da mesa da lista de abertas e finalização |
 
 Para rodar só o teste de ponta a ponta:
@@ -728,6 +867,7 @@ O desenvolvimento foi dividido em issues e integrado por pull requests:
 | 4. Padrões de projeto | PR #23 | Fachada, Strategy, finalização da rodada, testes de início, de finalização e de ponta a ponta |
 | 5. Consulta das cartas | — | US16 com Proxy de proteção e testes |
 | 6. Avaliação da mão (Épico 7) | — | US27 e US28 com Strategy (uma estratégia por combinação), comparador, apuração e testes; remoção da pontuação por soma |
+| 7. Controle das rodadas (Épico 6) | — | US23 e US24 com State (etapas da mão), cartas da mesa na finalização, embaralhamento injetável e testes |
 
 Contribuições de cada membro (registradas no Git ou informadas pela equipe):
 
@@ -735,7 +875,7 @@ Contribuições de cada membro (registradas no Git ou informadas pela equipe):
 | --- | --- |
 | lvds1999-spec (Lucas Vinícius) | Estrutura inicial, US01, US09 e US10 (issues #1 a #10), tabelas e partidas de exemplo, README, testes de início de partida e de ponta a ponta; US16 (consulta das próprias cartas) com o padrão Proxy de proteção e seus testes; US27 e US28 (avaliação e comparação de mãos) com o padrão Strategy e seus testes |
 | ravigalindo (Ravi Ferreira Galindo) | US12 e US13 (issue #21, PR #22); Fachada, Strategy, modelo e finalização da rodada com testes (PR #23) |
-| FellypeMeneses | Apoio e supervisão de parte do desenvolvimento, sem commits em seu nome; revisão e merge do PR #22 |
+| FellypeMeneses | Apoio e supervisão de parte do desenvolvimento; revisão e merge do PR #22; US23 e US24 (revelação do flop e do turn) com o padrão State e seus testes |
 
 Histórias com padrão de projeto e o membro responsável:
 
@@ -745,22 +885,22 @@ Histórias com padrão de projeto e o membro responsável:
 | ravigalindo (Ravi Ferreira Galindo) | Finalizar rodada (primeira versão, por soma; substituída pela US27 e US28) | Strategy |
 | lvds1999-spec (Lucas Vinícius) | US27 e US28 — Avaliação e comparação de mãos | Strategy |
 | lvds1999-spec (Lucas Vinícius) | US16 — Visualizar as próprias cartas | Proxy de proteção |
+| FellypeMeneses | US23 e US24 — Revelar o flop e o turn | State |
 
 ## Limitações conhecidas
 
-- **Combinações possíveis:** cada jogador tem só 2 cartas e não há cartas
-  comunitárias. Por isso, numa partida real só saem **par** e **carta alta**.
-  As outras 8 combinações estão implementadas e testadas com mãos de 5 e 7
-  cartas, prontas para quando houver cartas comunitárias.
+- **Cartas da mesa:** o flop e o turn já são revelados (US23 e US24), mas o
+  river (US25) ainda não. Por isso, cada jogador é avaliado com no máximo 6
+  cartas. O avaliador já aceita 7 cartas, e o river só exige um novo estado.
+- **Rodadas de apostas:** ainda não existem. A revelação não espera o fim de
+  uma rodada de apostas, como dizem a US23 e a US24: o responsável pela mesa
+  revela cada etapa pela rota `revelar`.
 - **Mesa:** não há endpoint para criar mesas. O responsável é o primeiro jogador
   que entra, e as mesas vêm das partidas de exemplo ou são inseridas direto no
   banco.
 - **Partidas de exemplo:** os contadores de participantes das partidas de exemplo
   não têm vínculos reais em `participantes`. Assim, essas mesas mostram jogadores
   que não existem. Ao iniciar, o contador é recalculado pelos vínculos reais.
-- **Testes:** o embaralhamento usa `SystemRandom` criado dentro da fachada e não
-  pode ser substituído nos testes. Por isso, não há teste com resultado de
-  distribuição fixo.
 - **Autenticação:** não há. O solicitante é identificado apenas pelo
   `idJogador` informado.
 
